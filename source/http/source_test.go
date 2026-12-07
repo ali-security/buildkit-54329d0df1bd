@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/diff/apply"
@@ -25,6 +26,50 @@ import (
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
+
+func TestSafeFileName(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name string
+		in   string
+		want string
+	}
+
+	tests := []testCase{
+		{name: "simple", in: "foo", want: "foo"},
+		{name: "simple_ext", in: "foo.txt", want: "foo.txt"},
+		{name: "unicode_cjk", in: "資料.txt", want: "資料.txt"},
+		{name: "unicode_cyrillic", in: "тест-файл", want: "тест-файл"},
+		{name: "spaces_allowed", in: "name with spaces.txt", want: "name with spaces.txt"},
+		{name: "trim_outer_whitespace", in: "  foo.txt  ", want: "foo.txt"},
+		{name: "unix_path", in: "a/b/c.txt", want: "c.txt"},
+		{name: "empty", in: "", want: "download"},
+		{name: "dot", in: ".", want: "download"},
+		{name: "dot_dot", in: "..", want: "download"},
+		{name: "traversal_unix", in: "../", want: "download"},
+		{name: "nul_byte", in: "a\x00b", want: "download"},
+		{name: "control", in: "a\nb", want: "download"},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{name: "windows_traversal", in: "..\\", want: "download"},
+			testCase{name: "windows_path_basename", in: "a\\b\\c.txt", want: "c.txt"},
+		)
+	} else {
+		tests = append(tests,
+			testCase{name: "windows_traversal_literal", in: "..\\", want: "..\\"},
+			testCase{name: "windows_path_literal", in: "a\\b\\c.txt", want: "a\\b\\c.txt"},
+		)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, safeFileName(tt.in))
+		})
+	}
+}
 
 func TestHTTPSource(t *testing.T) {
 	t.Parallel()
@@ -185,6 +230,47 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	for _, filename := range []string{
+		"../../../escape",
+		"/../../escape",
+		"dir/../../escape",
+	} {
+		id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: filename}
+
+		h, err := hs.Resolve(ctx, id, nil, nil)
+		require.NoError(t, err)
+
+		_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+
+		ref, err := h.Snapshot(ctx, nil)
+		require.NoError(t, err)
+
+		// the file must be written inside the snapshot with only its base name
+		dt, err := readFile(ctx, ref, "escape")
+		require.NoError(t, err, "filename %q", filename)
+		require.Equal(t, []byte("content1"), dt)
+
+		ref.Release(context.TODO())
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {

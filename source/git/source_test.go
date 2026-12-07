@@ -1091,6 +1091,121 @@ func testSubdir(t *testing.T, keepGitDir bool) {
 	require.Equal(t, "abc\n", string(dt))
 }
 
+func TestSubdirTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	t.Parallel()
+
+	ctx := logProgressStreams(context.Background(), t)
+
+	gs := setupGitSource(t, t.TempDir())
+
+	repodir := t.TempDir()
+
+	runShell(t, repodir,
+		"git -c init.defaultBranch=master init",
+		"git config --local user.email test",
+		"git config --local user.name test",
+		"echo foo > abc",
+		"mkdir sub",
+		"echo abc > sub/bar",
+		"git add abc sub",
+		"git commit -m initial",
+	)
+
+	repoURL := serveGitRepo(t, repodir)
+
+	// subdir components that try to leave the checkout directory must stay
+	// confined to the repository root
+	for _, subdir := range []string{"../../sub", "sub/../../../sub", "/../sub"} {
+		id := &GitIdentifier{Remote: repoURL, Subdir: subdir}
+
+		g, err := gs.Resolve(ctx, id, nil, nil)
+		require.NoError(t, err)
+
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err, "subdir %q", subdir)
+
+		mount, err := ref.Mount(ctx, true, nil)
+		require.NoError(t, err)
+
+		lm := snapshot.LocalMounter(mount)
+		dir, err := lm.Mount()
+		require.NoError(t, err)
+
+		fis, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Equal(t, 1, len(fis), "subdir %q", subdir)
+
+		dt, err := os.ReadFile(filepath.Join(dir, "bar"))
+		require.NoError(t, err)
+		require.Equal(t, "abc\n", string(dt))
+
+		require.NoError(t, lm.Unmount())
+		require.NoError(t, ref.Release(context.TODO()))
+	}
+}
+
+func TestSubdirSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	t.Parallel()
+
+	ctx := logProgressStreams(context.Background(), t)
+
+	gs := setupGitSource(t, t.TempDir())
+
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret"), []byte("secret\n"), 0600))
+
+	repodir := t.TempDir()
+
+	runShell(t, repodir,
+		"git -c init.defaultBranch=master init",
+		"git config --local user.email test",
+		"git config --local user.name test",
+		"echo foo > abc",
+		"mkdir sub",
+		"echo abc > sub/bar",
+		"ln -s '"+outside+"' link",
+		"ln -s '"+outside+"' sub/link",
+		"git add abc sub link",
+		"git commit -m initial",
+	)
+
+	repoURL := serveGitRepo(t, repodir)
+
+	// subdir must not resolve through a symlink or a file in the repository
+	for _, subdir := range []string{"link", "sub/link", "abc"} {
+		id := &GitIdentifier{Remote: repoURL, Subdir: subdir}
+
+		g, err := gs.Resolve(ctx, id, nil, nil)
+		require.NoError(t, err)
+
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+
+		_, err = g.Snapshot(ctx, nil)
+		require.ErrorContains(t, err, "contains non-directory", "subdir %q", subdir)
+	}
+
+	// files outside of the repository must be left untouched
+	fis, err := os.ReadDir(outside)
+	require.NoError(t, err)
+	require.Equal(t, 1, len(fis))
+
+	dt, err := os.ReadFile(filepath.Join(outside, "secret"))
+	require.NoError(t, err)
+	require.Equal(t, "secret\n", string(dt))
+}
+
 func setupGitSource(t *testing.T, tmpdir string) source.Source {
 	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
 	require.NoError(t, err)

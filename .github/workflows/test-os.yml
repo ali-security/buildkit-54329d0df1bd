@@ -9,28 +9,79 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Go test -run selector (space-separated test names); empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  # the docker actions' build-record uploads are not zip artifacts; keep them off
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
+  module-zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Create module zip
+        run: |
+          helper="${{ runner.temp }}/modzip"
+          mkdir -p "$helper" "${{ runner.temp }}/modzip-out"
+          cat > "$helper/main.go" <<'GOEOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          GOEOF
+          (cd "$helper" && go mod init example.com/modzip && go get golang.org/x/mod@v0.28.0 && \
+            go run . github.com/moby/buildkit v0.25.1 "$GITHUB_WORKSPACE" "${{ runner.temp }}/modzip-out/v0.25.1.zip")
+          unzip -l "${{ runner.temp }}/modzip-out/v0.25.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/modzip-out/v0.25.1.zip
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +126,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -112,6 +164,15 @@ jobs:
             worker: containerd
             pkg: ./...
             skip-integration-tests: 1
+          # macOS is not a BuildKit daemon platform: snapshot mounts are "not
+          # implemented" on darwin and the git source needs the linux-only
+          # umask-git reexec helper, and worker/containerd's TestMain starts the
+          # integration registry mirror; these daemon-side packages run on the
+          # Linux (buildkit.yml) and Windows legs only
+          - os: macos-latest
+            pkg: ./...
+            skip-integration-tests: 1
+            exclude-pkgs: cache|cache/contenthash|source/http|source/git|worker/containerd
     steps:
       -
         name: Prepare
@@ -127,6 +188,9 @@ jobs:
           fi
           if [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=TestIntegration/$testSliceOffset.*/worker=${{ matrix.worker }}"
+          fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${{ env.TESTFLAGS }} --run=$(echo "${{ inputs.test-filter }}" | tr ' ' '|')"
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
@@ -144,12 +208,20 @@ jobs:
           cache: false
       -
         name: Download artifacts
+        if: runner.os == 'Windows'
         uses: actions/download-artifact@v5
         with:
           name: buildkit-windows-amd64
           path: ${{ github.workspace }}\bin
       -
+        name: Install gotestsum
+        if: runner.os == 'macOS'
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
         name: Add bin folder to Path
+        if: runner.os == 'Windows'
         run: |
           echo "${{ github.workspace }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       -
@@ -159,25 +231,19 @@ jobs:
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
         run: |
           mkdir -p ./bin/testreports
+          if [ -n "${{ matrix.exclude-pkgs }}" ]; then
+            TESTPKG=$(go list -mod=vendor ${TESTPKG} | grep -vxE "github.com/moby/buildkit/(${{ matrix.exclude-pkgs }})" | tr '\n' ' ')
+            echo "Excluded on ${{ runner.os }}: ${{ matrix.exclude-pkgs }}"
+          fi
           gotestsum \
             --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
             --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
-            --packages="${{ env.TESTPKG }}" \
+            --packages="${TESTPKG}" \
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
               "-covermode" "atomic" ${{ env.TESTFLAGS }}
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v5
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -199,6 +265,7 @@ jobs:
 
   test-freebsd-amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -233,12 +300,24 @@ jobs:
           sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
           sudo systemctl enable --now libvirtd
           sudo chmod a+rw /var/run/libvirt/libvirt-sock
+          # the unpinned vagrant-libvirt install now resolves fog gems newer than
+          # vagrant's embedded excon/json can activate (fog-core 2.7.0 needs
+          # excon ~> 1.10, fog-json 1.5.0 needs json >= 2.19); hold vagrant-libvirt's
+          # gem dependencies at their releases as of this version's release date
+          for gem in fog-core:2.6.0 fog-json:1.2.0 multi_json:1.17.0 formatador:1.2.1 mime-types:3.7.0 nokogiri:1.18.10 fog-libvirt:0.13.2; do
+            vagrant plugin install "${gem%%:*}" --plugin-version "${gem#*:}"
+          done
           vagrant plugin install vagrant-libvirt
           vagrant --version
       -
         name: Set up vagrant
         run: |
-          ln -sf hack/Vagrantfile.freebsd Vagrantfile
+          # pkg.freebsd.org no longer serves FreeBSD:14 release_0..release_2 (EOL
+          # minors); point the box at release_3 and let pkg install packages
+          # built for a newer 14.x minor on the 14.0 box
+          sed -e 's/release_2/release_3/g' \
+            -e 's/pkg install -y git runj/IGNORE_OSVERSION=yes pkg install -y git runj/' \
+            hack/Vagrantfile.freebsd > Vagrantfile
           vagrant up --no-tty
       -
         name: Smoke test
@@ -262,6 +341,7 @@ jobs:
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

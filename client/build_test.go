@@ -2030,13 +2030,13 @@ func testClientGatewayContainerHostNetworkingValidation(t *testing.T, sb integra
 
 func testClientGatewayContainerHostNetworking(t *testing.T, sb integration.Sandbox, expectFail bool) {
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is not set")
 	}
 
 	if sb.Rootless() && sb.Value("netmode") == defaultNetwork {
 		// skip "default" network test for rootless, it always runs with "host" network
 		// https://github.com/moby/buildkit/blob/v0.9.0/docs/rootless.md#known-limitations
-		t.SkipNow()
+		t.Skip("rootless workers always run with host network")
 	}
 
 	requiresLinux(t)

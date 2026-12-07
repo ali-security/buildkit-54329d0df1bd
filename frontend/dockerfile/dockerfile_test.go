@@ -7281,7 +7281,7 @@ COPY --from=base /ulimit /
 func testCgroupParent(t *testing.T, sb integration.Sandbox) {
 	integration.SkipOnPlatform(t, "windows")
 	if sb.Rootless() {
-		t.SkipNow()
+		t.Skip("not supported on rootless workers")
 	}
 
 	if _, err := os.Lstat("/sys/fs/cgroup/cgroup.subtree_control"); os.IsNotExist(err) {
@@ -10346,7 +10346,7 @@ func (f *clientFrontend) DFCmdArgs(ctx, dockerfile string) (string, string) {
 }
 
 func (f *clientFrontend) RequiresBuildctl(t *testing.T) {
-	t.Skip()
+	t.Skip("not applicable to frontend=client: it runs the Dockerfile frontend in-process via client.Build and has no buildctl command line (DFCmdArgs is empty); covered by frontend=builtin and frontend=gateway")
 }
 
 type gatewayFrontend struct {

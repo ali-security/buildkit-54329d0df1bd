@@ -348,11 +348,14 @@ func testCacheExportCacheKeyLoop(t *testing.T, sb integration.Sandbox) {
 }
 
 func testBridgeNetworking(t *testing.T, sb integration.Sandbox) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux-only: runs a Linux busybox image over the CNI bridge network; network integration tests are enabled only in the Linux integration-tests image")
+	}
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is not set")
 	}
 	if sb.Rootless() { // bridge is not used by default, even with detach-netns
-		t.SkipNow()
+		t.Skip("bridge network is not used by rootless workers")
 	}
 	c, err := New(sb.Context(), sb.Address())
 	require.NoError(t, err)
@@ -373,7 +376,7 @@ func testBridgeNetworkingDNSNoRootless(t *testing.T, sb integration.Sandbox) {
 	integration.SkipOnPlatform(t, "windows")
 	workers.CheckFeatureCompat(t, sb, workers.FeatureCNINetwork)
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is not set")
 	}
 
 	c, err := New(sb.Context(), sb.Address())
@@ -411,7 +414,7 @@ func testBridgeNetworkingDNSNoRootless(t *testing.T, sb integration.Sandbox) {
 
 func testHostNetworking(t *testing.T, sb integration.Sandbox) {
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is not set")
 	}
 	netMode := sb.Value("netmode")
 	var allowedEntitlements []string
@@ -607,7 +610,7 @@ func testExportBusyboxLocal(t *testing.T, sb integration.Sandbox) {
 
 func testHostnameLookup(t *testing.T, sb integration.Sandbox) {
 	if sb.Rootless() { // bridge is not used by default, even with detach-netns
-		t.SkipNow()
+		t.Skip("bridge network is not used by rootless workers")
 	}
 
 	c, err := New(sb.Context(), sb.Address())
@@ -631,7 +634,7 @@ func testHostnameLookup(t *testing.T, sb integration.Sandbox) {
 // moby/buildkit#1301
 func testHostnameSpecifying(t *testing.T, sb integration.Sandbox) {
 	if sb.Rootless() { // bridge is not used by default, even with detach-netns
-		t.SkipNow()
+		t.Skip("bridge network is not used by rootless workers")
 	}
 
 	c, err := New(sb.Context(), sb.Address())
@@ -986,7 +989,7 @@ func testUlimit(t *testing.T, sb integration.Sandbox) {
 
 func testCgroupParent(t *testing.T, sb integration.Sandbox) {
 	if sb.Rootless() {
-		t.SkipNow()
+		t.Skip("not supported on rootless workers")
 	}
 
 	if _, err := os.Lstat("/sys/fs/cgroup/cgroup.subtree_control"); os.IsNotExist(err) {
@@ -1316,7 +1319,7 @@ func testSecurityModeSysfs(t *testing.T, sb integration.Sandbox) {
 	integration.SkipOnPlatform(t, "windows")
 	workers.CheckFeatureCompat(t, sb, workers.FeatureSecurityMode)
 	if sb.Rootless() {
-		t.SkipNow()
+		t.Skip("not supported on rootless workers")
 	}
 
 	mode := llb.SecurityModeSandbox
@@ -4335,7 +4338,7 @@ func testSourceDateEpochImageExporter(t *testing.T, sb integration.Sandbox) {
 	integration.SkipOnPlatform(t, "windows")
 	cdAddress := sb.ContainerdAddress()
 	if cdAddress == "" {
-		t.SkipNow()
+		t.Skip("worker has no containerd address")
 	}
 
 	// https://github.com/containerd/containerd/commit/133ddce7cf18a1db175150e7a69470dea1bb3132
